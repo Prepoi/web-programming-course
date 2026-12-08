@@ -121,10 +121,15 @@ export type RequestState =
   | { status: "success" }
   | { status: "error"; message: string };
 
-export type TrainingSetSummary = {
+export type AvailableSet = {
   id: string;
   title: string;
   taskCount: number;
+};
+
+export type AvailableSetsResponse = {
+  sets: AvailableSet[];
+  currentAttemptId: string | null;
 };
 
 export type ServerAttempt = {
@@ -132,6 +137,7 @@ export type ServerAttempt = {
   setId: string;
   status: "in-progress" | "submitted";
   answers: Answer[];
+  tasks: Task[];
 };
 
 export type ResultItem = {

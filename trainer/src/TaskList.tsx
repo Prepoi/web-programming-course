@@ -6,6 +6,7 @@ type TaskListProps = {
   answers: Answer[];
   onSelect: (taskId: string) => void;
   selectedId: string | null;
+  disabled?: boolean;
 };
 
 export default function TaskList({
@@ -13,6 +14,7 @@ export default function TaskList({
   answers,
   onSelect,
   selectedId,
+  disabled = false,
 }: TaskListProps) {
   return (
     <div>
@@ -27,6 +29,7 @@ export default function TaskList({
               <button
                 type="button"
                 onClick={() => onSelect(task.id)}
+                disabled={disabled}
                 aria-current={task.id === selectedId ? "true" : undefined}
                 style={{
                   fontWeight: task.id === selectedId ? "bold" : "normal",

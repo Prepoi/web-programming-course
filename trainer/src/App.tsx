@@ -1,190 +1,279 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type {
   Answer,
   AttemptResult,
+  AvailableSet,
   RequestState,
   ServerAttempt,
   TrainingSet,
 } from "./domain";
 import { getProgress } from "./domain";
 import { getUnansweredTasks } from "./attempt";
-import { ApiError, trainerApi } from "./api/trainerApi";
+import { createTrainerApi, type TrainerApi } from "./api/trainerApi";
+import ConnectionScreen from "./ConnectionScreen";
+import ModuleList from "./ModuleList";
 import TaskList from "./TaskList";
 import TaskCard from "./TaskCard";
 import TaskReview from "./TaskReview";
 
-const STORAGE_ATTEMPT_KEY = "trainer_attempt_id";
+type View = "connect" | "modules" | "attempt" | "result" | "resume-error";
+
+type Connection = {
+  baseUrl: string;
+  accessCode: string;
+};
+
+function getErrorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback;
+}
+
+function normalizeBaseUrl(value: string): string {
+  return value.trim().replace(/\/+$/, "");
+}
+
+function toTrainingSet(
+  attempt: ServerAttempt,
+  module: AvailableSet | null
+): TrainingSet {
+  return {
+    id: attempt.setId,
+    title: module?.title ?? attempt.setId,
+    tasks: attempt.tasks,
+  };
+}
 
 export default function App() {
-  const [trainingSet, setTrainingSet] = useState<TrainingSet | null>(null);
+  const [view, setView] = useState<View>("connect");
+
+  const [api, setApi] = useState<TrainerApi | null>(null);
+  const [connection, setConnection] = useState<Connection | null>(null);
+  const [availableSets, setAvailableSets] = useState<AvailableSet[]>([]);
+  const [activeModule, setActiveModule] = useState<AvailableSet | null>(null);
+  const [resumeAttemptId, setResumeAttemptId] = useState<string | null>(null);
+
   const [attempt, setAttempt] = useState<ServerAttempt | null>(null);
   const [result, setResult] = useState<AttemptResult | null>(null);
-
   const [selectedTaskId, setSelectedTaskId] = useState("");
   const [showReview, setShowReview] = useState(false);
 
-  const [initState, setInitState] = useState<RequestState>({ status: "loading" });
+  const [connectState, setConnectState] = useState<RequestState>({ status: "idle" });
   const [actionState, setActionState] = useState<RequestState>({ status: "idle" });
-  const [restoreMessage, setRestoreMessage] = useState<string | null>(null);
 
-  async function loadInitialData() {
-    setInitState({ status: "loading" });
-    setRestoreMessage(null);
+  async function loadAttempt(
+    client: TrainerApi,
+    attemptId: string,
+    sets: AvailableSet[]
+  ) {
+    setConnectState({ status: "loading" });
 
     try {
-      const sets = await trainerApi.getSets();
-      if (sets.length === 0) {
-        throw new Error("На сервере нет доступных учебных модулей.");
+      const loaded = await client.getAttempt(attemptId);
+
+      if (loaded.tasks.length === 0) {
+        throw new Error("Сервер не вернул задания попытки.");
       }
 
-      const loadedSet = await trainerApi.getSetById(sets[0].id);
-      setTrainingSet(loadedSet);
-      setSelectedTaskId(loadedSet.tasks[0]?.id ?? "");
+      const moduleSummary =
+        sets.find((set) => set.id === loaded.setId) ?? {
+          id: loaded.setId,
+          title: loaded.setId,
+          taskCount: loaded.tasks.length,
+        };
 
-      const savedAttemptId = localStorage.getItem(STORAGE_ATTEMPT_KEY);
-      if (savedAttemptId) {
-        try {
-          const existing = await trainerApi.getAttempt(savedAttemptId);
-          setAttempt(existing);
-          if (existing.status === "submitted") {
-            const res = await trainerApi.getResult(existing.id);
-            setResult(res);
-          } else {
-            setResult(null);
-          }
-        } catch (err) {
-          if (err instanceof ApiError && err.status === 404) {
-            localStorage.removeItem(STORAGE_ATTEMPT_KEY);
-            setRestoreMessage(
-              "Предыдущую подтверждённую попытку не удалось восстановить (сервер не нашёл ID). Начата новая попытка."
-            );
-            const fresh = await trainerApi.createAttempt(loadedSet.id);
-            localStorage.setItem(STORAGE_ATTEMPT_KEY, fresh.id);
-            setAttempt(fresh);
-            setResult(null);
-          } else {
-            throw err;
-          }
-        }
+      setActiveModule(moduleSummary);
+      setAttempt(loaded);
+      setSelectedTaskId(loaded.tasks[0]?.id ?? "");
+      setShowReview(false);
+
+      if (loaded.status === "submitted") {
+        const loadedResult = await client.getResult(attemptId);
+        setResult(loadedResult);
+        setView("result");
       } else {
-        setRestoreMessage(
-          "Сохранённый идентификатор попытки не найден — восстановить подтверждённую попытку нельзя. Начата новая попытка."
-        );
-        const fresh = await trainerApi.createAttempt(loadedSet.id);
-        localStorage.setItem(STORAGE_ATTEMPT_KEY, fresh.id);
-        setAttempt(fresh);
         setResult(null);
+        setView("attempt");
       }
 
-      setInitState({ status: "success" });
-    } catch (err) {
-      setInitState({
+      setConnectState({ status: "success" });
+    } catch (error) {
+      setConnectState({
         status: "error",
-        message: err instanceof Error ? err.message : "Не удалось подключиться к серверу.",
+        message: getErrorMessage(error, "Не удалось восстановить текущую попытку."),
+      });
+      setView("resume-error");
+    }
+  }
+
+  async function handleConnect(baseUrl: string, accessCode: string) {
+    const normalizedUrl = normalizeBaseUrl(baseUrl);
+    const normalizedCode = accessCode.trim();
+
+    if (!normalizedUrl) {
+      setConnectState({ status: "error", message: "Укажите адрес API." });
+      return;
+    }
+
+    if (!normalizedCode) {
+      setConnectState({ status: "error", message: "Укажите код доступа." });
+      return;
+    }
+
+    setConnectState({ status: "loading" });
+    setActionState({ status: "idle" });
+
+    const client = createTrainerApi(normalizedUrl, normalizedCode);
+
+    try {
+      const catalog = await client.getAvailableSets();
+
+      setApi(client);
+      setConnection({ baseUrl: normalizedUrl, accessCode: normalizedCode });
+      setAvailableSets(catalog.sets);
+      setActiveModule(null);
+      setAttempt(null);
+      setResult(null);
+      setSelectedTaskId("");
+      setShowReview(false);
+
+      if (catalog.currentAttemptId) {
+        setResumeAttemptId(catalog.currentAttemptId);
+        await loadAttempt(client, catalog.currentAttemptId, catalog.sets);
+      } else {
+        setResumeAttemptId(null);
+        setView("modules");
+        setConnectState({ status: "success" });
+      }
+    } catch (error) {
+      setConnectState({
+        status: "error",
+        message: getErrorMessage(error, "Не удалось подключиться к API."),
+      });
+      setView("connect");
+    }
+  }
+
+  async function handleRetryResume() {
+    if (!api || !resumeAttemptId) return;
+    await loadAttempt(api, resumeAttemptId, availableSets);
+  }
+
+  function handleChangeServer() {
+    setView("connect");
+    setApi(null);
+    setConnection(null);
+    setAvailableSets([]);
+    setActiveModule(null);
+    setResumeAttemptId(null);
+    setAttempt(null);
+    setResult(null);
+    setSelectedTaskId("");
+    setShowReview(false);
+    setConnectState({ status: "idle" });
+    setActionState({ status: "idle" });
+  }
+
+  async function handleStartModule(setId: string) {
+    if (!api) return;
+
+    const moduleSummary = availableSets.find((set) => set.id === setId);
+    if (!moduleSummary) {
+      setActionState({
+        status: "error",
+        message: "Выбранный модуль отсутствует в каталоге.",
+      });
+      return;
+    }
+
+    setActionState({ status: "loading" });
+
+    try {
+      const created = await api.createAttempt(setId);
+
+      if (created.tasks.length === 0) {
+        throw new Error("Сервер не вернул задания модуля.");
+      }
+
+      setActiveModule(moduleSummary);
+      setAttempt(created);
+      setResult(null);
+      setSelectedTaskId(created.tasks[0]?.id ?? "");
+      setShowReview(false);
+      setView("attempt");
+      setActionState({ status: "success" });
+    } catch (error) {
+      setActionState({
+        status: "error",
+        message: getErrorMessage(error, "Не удалось начать попытку."),
       });
     }
   }
 
-  useEffect(() => {
-    void loadInitialData();
-  }, []);
-
   async function handleSaveAnswer(answer: Answer) {
-    if (!attempt) return;
+    if (!api || !attempt) return;
+
     setActionState({ status: "loading" });
+
     try {
-      const updated = await trainerApi.saveAnswer(attempt.id, answer);
+      const updated = await api.saveAnswer(attempt.id, answer);
       setAttempt(updated);
       setActionState({ status: "success" });
-    } catch (err) {
+    } catch (error) {
       setActionState({
         status: "error",
-        message: err instanceof Error ? err.message : "Ошибка при сохранении ответа.",
+        message: getErrorMessage(error, "Ошибка при сохранении ответа."),
       });
     }
   }
 
   async function handleClearAnswer(taskId: string) {
-    if (!attempt) return;
+    if (!api || !attempt) return;
+
     setActionState({ status: "loading" });
+
     try {
-      const updated = await trainerApi.deleteAnswer(attempt.id, taskId);
+      const updated = await api.deleteAnswer(attempt.id, taskId);
       setAttempt(updated);
       setActionState({ status: "success" });
-    } catch (err) {
+    } catch (error) {
       setActionState({
         status: "error",
-        message: err instanceof Error ? err.message : "Ошибка при очистке ответа.",
+        message: getErrorMessage(error, "Ошибка при очистке ответа."),
       });
     }
   }
 
   async function handleFinish() {
-    if (!attempt || !trainingSet) return;
+    if (!api || !attempt) return;
 
-    const unanswered = getUnansweredTasks(trainingSet, attempt.answers);
+    const activeSet = toTrainingSet(attempt, activeModule);
+    const unanswered = getUnansweredTasks(activeSet, attempt.answers);
+
     if (unanswered.length > 0) {
-      const ids = unanswered.map((t) => t.id).join(", ");
+      const ids = unanswered.map((task) => task.id).join(", ");
       if (!window.confirm(`Вы не ответили на задания: ${ids}. Завершить попытку?`)) {
         return;
       }
     }
 
     setActionState({ status: "loading" });
+
     try {
-      const attemptResult = await trainerApi.submitAttempt(attempt.id);
+      const attemptResult = await api.submitAttempt(attempt.id);
       setAttempt({ ...attempt, status: "submitted" });
       setResult(attemptResult);
       setShowReview(false);
+      setView("result");
       setActionState({ status: "success" });
-    } catch (err) {
+    } catch (error) {
       setActionState({
         status: "error",
-        message: err instanceof Error ? err.message : "Ошибка при завершении попытки.",
+        message: getErrorMessage(error, "Ошибка при завершении попытки."),
       });
     }
   }
 
-  async function handleRestart() {
-    if (!trainingSet) return;
-    setActionState({ status: "loading" });
-    try {
-      const fresh = await trainerApi.createAttempt(trainingSet.id);
-      localStorage.setItem(STORAGE_ATTEMPT_KEY, fresh.id);
-      setAttempt(fresh);
-      setResult(null);
-      setRestoreMessage(null);
-      setShowReview(false);
-      setSelectedTaskId(trainingSet.tasks[0]?.id ?? "");
-      setActionState({ status: "success" });
-    } catch (err) {
-      setActionState({
-        status: "error",
-        message: err instanceof Error ? err.message : "Не удалось создать новую попытку.",
-      });
-    }
-  }
-
-  if (initState.status === "loading") {
-    return <div>Загрузка модуля с сервера...</div>;
-  }
-
-  if (initState.status === "error" || !trainingSet || !attempt) {
-    return (
-      <div style={{ padding: "20px", background: "#fee2e2", borderRadius: "8px" }}>
-        <h1>Ошибка подключения к API</h1>
-        <p>{initState.status === "error" ? initState.message : "Неизвестная ошибка."}</p>
-        <button type="button" onClick={() => void loadInitialData()}>
-          Повторить загрузку
-        </button>
-      </div>
-    );
-  }
-
-  const isSubmitted = attempt.status === "submitted";
   const isLoading = actionState.status === "loading";
-  const progress = getProgress(trainingSet, attempt.answers);
-  const unansweredTasks = getUnansweredTasks(trainingSet, attempt.answers);
+  const activeSet = attempt ? toTrainingSet(attempt, activeModule) : null;
 
   const errorBanner = actionState.status === "error" && (
     <div
@@ -198,51 +287,142 @@ export default function App() {
         display: "flex",
         justifyContent: "space-between",
         alignItems: "center",
+        gap: "12px",
       }}
     >
-      <span>{actionState.message} (Ваш ввод сохранён, повторите действие)</span>
+      <span>{actionState.message} Повторите действие.</span>
       <button type="button" onClick={() => setActionState({ status: "idle" })}>
         Скрыть
       </button>
     </div>
   );
 
-  if (isSubmitted) {
+  if (view === "connect") {
+    return <ConnectionScreen state={connectState} onConnect={handleConnect} />;
+  }
+
+  if (view === "resume-error") {
     return (
       <div>
-        <h1>{trainingSet.title} — Результаты</h1>
-        <p><small>ID попытки: {attempt.id}</small></p>
+        <h1>Не удалось восстановить попытку</h1>
+        <p role="alert">
+          {connectState.status === "error"
+            ? connectState.message
+            : "Сервер не вернул подтверждённое состояние попытки."}
+        </p>
+        <p>
+          Новая попытка не создаётся автоматически, чтобы не выдать её за продолжение
+          прежней.
+        </p>
+        <div style={{ display: "flex", gap: "10px" }}>
+          <button
+            type="button"
+            onClick={() => void handleRetryResume()}
+            disabled={connectState.status === "loading"}
+          >
+            Повторить
+          </button>
+          <button
+            type="button"
+            onClick={handleChangeServer}
+            disabled={connectState.status === "loading"}
+          >
+            Сменить сервер
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (view === "modules") {
+    return (
+      <div>
+        <h1>Выбор учебного модуля</h1>
+        <p>
+          <small>API: {connection?.baseUrl}</small>
+        </p>
         {errorBanner}
-
-        <TaskReview
-          set={trainingSet}
-          answers={attempt.answers}
-          isSubmitted={true}
-          result={result}
-          actionState={actionState}
+        <ModuleList
+          sets={availableSets}
+          disabled={isLoading}
+          onSelect={(setId) => void handleStartModule(setId)}
         />
-
         <button
           type="button"
-          onClick={() => void handleRestart()}
+          onClick={handleChangeServer}
           disabled={isLoading}
           style={{ marginTop: "20px" }}
         >
-          {isLoading ? "Создание..." : "Начать новую попытку"}
+          Сменить сервер
         </button>
       </div>
     );
   }
 
+  if (view === "result") {
+    if (!attempt || !activeSet || !result) {
+      return (
+        <div>
+          <h1>Результат недоступен</h1>
+          <p>Не удалось получить подтверждённый результат попытки.</p>
+          <button type="button" onClick={handleChangeServer}>
+            Сменить сервер
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <div>
+        <h1>{activeSet.title} — Результаты</h1>
+        <p>
+          <small>ID попытки: {attempt.id}</small>
+        </p>
+        {errorBanner}
+        <TaskReview
+          set={activeSet}
+          answers={attempt.answers}
+          isSubmitted={true}
+          result={result}
+          actionState={actionState}
+        />
+        <button
+          type="button"
+          onClick={handleChangeServer}
+          style={{ marginTop: "20px" }}
+        >
+          Сменить сервер
+        </button>
+      </div>
+    );
+  }
+
+  if (!attempt || !activeSet) {
+    return (
+      <div>
+        <h1>Попытка не загружена</h1>
+        <p>Вернитесь к подключению и повторите попытку.</p>
+        <button type="button" onClick={handleChangeServer}>
+          Сменить сервер
+        </button>
+      </div>
+    );
+  }
+
+  const progress = getProgress(activeSet, attempt.answers);
+  const unansweredTasks = getUnansweredTasks(activeSet, attempt.answers);
+
   if (showReview) {
     return (
       <div>
-        <h1>{trainingSet.title} — Обзор до завершения</h1>
-        <p><small>ID попытки: {attempt.id}</small></p>
+        <h1>{activeSet.title} — Обзор до завершения</h1>
+        <p>
+          <small>ID попытки: {attempt.id}</small>
+        </p>
         {errorBanner}
 
         <TaskReview
-          set={trainingSet}
+          set={activeSet}
           answers={attempt.answers}
           isSubmitted={false}
           result={null}
@@ -256,7 +436,11 @@ export default function App() {
         />
 
         <div style={{ display: "flex", gap: "10px", marginTop: "20px" }}>
-          <button type="button" onClick={() => setShowReview(false)} disabled={isLoading}>
+          <button
+            type="button"
+            onClick={() => setShowReview(false)}
+            disabled={isLoading}
+          >
             Вернуться к заданиям
           </button>
           <button
@@ -268,40 +452,69 @@ export default function App() {
             {isLoading ? "Отправка..." : "Завершить попытку"}
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={handleChangeServer}
+          disabled={isLoading}
+          style={{ marginTop: "12px" }}
+        >
+          Сменить сервер
+        </button>
       </div>
     );
   }
 
-  const currentIndex = trainingSet.tasks.findIndex((t) => t.id === selectedTaskId);
+  const currentIndex = activeSet.tasks.findIndex((task) => task.id === selectedTaskId);
   const safeIndex = currentIndex !== -1 ? currentIndex : 0;
-  const currentTask = trainingSet.tasks[safeIndex];
-  const currentAnswer = attempt.answers.find((a) => a.taskId === currentTask.id);
+  const currentTask = activeSet.tasks[safeIndex];
+
+  if (!currentTask) {
+    return (
+      <div>
+        <h1>В модуле нет заданий</h1>
+        <p>Сервер вернул пустой список заданий.</p>
+        <button type="button" onClick={handleChangeServer}>
+          Сменить сервер
+        </button>
+      </div>
+    );
+  }
+
+  const currentAnswer = attempt.answers.find(
+    (answer) => answer.taskId === currentTask.id
+  );
 
   return (
     <div>
-      <h1>{trainingSet.title}</h1>
-      <p><small>ID попытки: {attempt.id}</small></p>
-
-      {restoreMessage && (
-        <p style={{ background: "#fef3c7", padding: "10px 12px", borderRadius: "6px" }}>
-          {restoreMessage}
-        </p>
-      )}
+      <h1>{activeSet.title}</h1>
+      <p>
+        <small>
+          ID попытки: {attempt.id} · API: {connection?.baseUrl}
+        </small>
+      </p>
 
       {errorBanner}
 
       <p>
         Подтверждено сервером: {progress.filled} из {progress.total}
         {unansweredTasks.length > 0
-          ? ` (пропущено: ${unansweredTasks.map((t) => t.id).join(", ")})`
+          ? ` (пропущено: ${unansweredTasks.map((task) => task.id).join(", ")})`
           : " (все задания сохранены)"}
       </p>
 
-      <div className="container">
+      <div
+        style={{
+          display: "flex",
+          gap: "24px",
+          alignItems: "flex-start",
+        }}
+      >
         <TaskList
-          tasks={trainingSet.tasks}
+          tasks={activeSet.tasks}
           answers={attempt.answers}
           selectedId={currentTask.id}
+          disabled={isLoading}
           onSelect={(taskId) => {
             setActionState({ status: "idle" });
             setSelectedTaskId(taskId);
@@ -314,16 +527,16 @@ export default function App() {
             confirmedAnswer={currentAnswer}
             isSubmitted={false}
             actionState={actionState}
-            onSaveAnswer={(ans) => void handleSaveAnswer(ans)}
+            onSaveAnswer={(answer) => void handleSaveAnswer(answer)}
             onClearAnswer={(taskId) => void handleClearAnswer(taskId)}
           />
 
-          <div style={{ display: "flex", gap: "10px", marginTop: "20px" }}>
+          <div style={{ display: "flex", gap: "10px", marginTop: "20px", flexWrap: "wrap" }}>
             <button
               type="button"
               onClick={() => {
                 setActionState({ status: "idle" });
-                setSelectedTaskId(trainingSet.tasks[Math.max(0, safeIndex - 1)].id);
+                setSelectedTaskId(activeSet.tasks[Math.max(0, safeIndex - 1)].id);
               }}
               disabled={safeIndex === 0 || isLoading}
             >
@@ -335,10 +548,10 @@ export default function App() {
               onClick={() => {
                 setActionState({ status: "idle" });
                 setSelectedTaskId(
-                  trainingSet.tasks[Math.min(trainingSet.tasks.length - 1, safeIndex + 1)].id
+                  activeSet.tasks[Math.min(activeSet.tasks.length - 1, safeIndex + 1)].id
                 );
               }}
-              disabled={safeIndex === trainingSet.tasks.length - 1 || isLoading}
+              disabled={safeIndex === activeSet.tasks.length - 1 || isLoading}
             >
               Далее
             </button>
@@ -365,6 +578,15 @@ export default function App() {
           </div>
         </div>
       </div>
+
+      <button
+        type="button"
+        onClick={handleChangeServer}
+        disabled={isLoading}
+        style={{ marginTop: "20px" }}
+      >
+        Сменить сервер
+      </button>
     </div>
   );
 }
